@@ -2831,18 +2831,18 @@ class TestSharedGlyphCollateral:
         bounds = _get_bounds(m, cmap[0x30FB])
         assert bounds is not None, "U+30FB has no outline"
 
-    def test_replaced_glyphs_preserve_base_vertical_metrics(self):
-        """Replaced glyphs must keep their original base vmtx rows.
-
-        If a copied or duplicated glyph misses vmtx, the later consistency
-        pass backfills topSideBearing=0, which moves the glyph too high in
-        vertical text.
-        """
+    def test_vertical_metrics_follow_glyph_ownership(self):
+        """Only base-owned glyphs keep the base row when sub lacks vmtx."""
         m = self._merge()
         base = TTFont(JP_STATIC)
         try:
             cmap = m.getBestCmap()
             base_cmap = base.getBestCmap()
+            with TTFont(EN_FULL) as sub:
+                sub_cmap = sub.getBestCmap()
+            os2 = m["OS/2"]
+            upm = m["head"].unitsPerEm
+            origin = round((upm + os2.sTypoAscender + os2.sTypoDescender) / 2)
             for cp in (
                 0x0020, 0x002D, 0x00A0, 0x02BB, 0x0399, 0x2003,
                 0x2011, 0x2012, 0x2013, 0x2018, 0x2026, 0x24EA,
@@ -2852,9 +2852,11 @@ class TestSharedGlyphCollateral:
                 base_glyph = base_cmap.get(cp)
                 assert merged_glyph is not None, f"U+{cp:04X} missing"
                 assert base_glyph is not None, f"U+{cp:04X} missing in base"
-                assert m["vmtx"].metrics[merged_glyph] == (
-                    base["vmtx"].metrics[base_glyph]
-                )
+                expected = base["vmtx"].metrics[base_glyph]
+                if cp in sub_cmap:
+                    top = getattr(m["glyf"][merged_glyph], "yMax", 0)
+                    expected = (upm, origin - top)
+                assert m["vmtx"].metrics[merged_glyph] == expected
         finally:
             base.close()
 

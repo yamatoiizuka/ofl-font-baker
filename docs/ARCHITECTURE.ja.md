@@ -184,12 +184,17 @@ cross-codepoint 保護によって Inter の U+2026 が `ellipsis.sub` に
 SingleSubst を `ellipsis.sub` にもコピーしないと、codepoint は残って
 いても縦組み shaping から外れる。
 
-したがって、base 由来または base codepoint と重なるリネームでは
-以下も追従させる。
+base 由来の複製には元の `vmtx` と `VORG` を引き継ぐ。リネームした
+置換先にも `vert` と `vrt2` の SingleSubst を引き継ぐ。
 
-- `vmtx` row
-- `VORG` origin record（存在する場合）
-- `vert` / `vrt2` の SingleSubst mapping（リネームされた入力 glyph 用）
+出力に `vmtx` があり、追加フォントにない場合、コピーした全グリフの
+縦送りを 1 em に統一する。出力の組版用の行の中心が em の中央に来るように、
+縦原点を `round((UPM + sTypoAscender + sTypoDescender) / 2)` とする。
+OS/2 がない場合は `hhea` の ascent と descent を符号付きで用いる。
+置換前の輪郭に依存する上余白の保持よりも共通の原点を優先し、原点から
+変形後の yMax（空グリフは 0）を引いて上余白を求める。VORG があれば
+同じ原点を設定する。コピーした部品と合成グリフの縦送りと縦原点は
+共通になる。縦メトリクスの合成時に TrueType の `USE_MY_METRICS` は変更しない。
 
 リネーム戦略自体は引き続き必要である。共有 glyph slot を分割しないと、
 ある codepoint だけを置換したつもりでも、同じ base glyph を共有していた

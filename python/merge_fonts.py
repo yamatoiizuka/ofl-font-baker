@@ -1214,6 +1214,33 @@ def transform_tt_glyph_inplace(font: TTFont, glyph_name: str,
         hmtx.metrics[glyph_name] = (int(round(aw * scale)), int(round(lsb * scale)))
 
 
+def _synthesize_vertical_metrics(font, copied):
+    """Center the output typographic line in one em, keeping a common baseline."""
+    upm = font["head"].unitsPerEm
+    os2 = font.get("OS/2")
+    if os2:
+        center = (os2.sTypoAscender + os2.sTypoDescender) / 2
+    else:
+        center = (font["hhea"].ascent + font["hhea"].descent) / 2
+    origin = round(upm / 2 + center)
+    glyf = font.get("glyf")
+    vmtx = font["vmtx"].metrics
+    vorg = font.get("VORG")
+    if glyf is None:
+        strings = font["CFF "].cff.topDictIndex[0].CharStrings
+    for name in copied:
+        if glyf is not None:
+            glyph = glyf[name]
+            glyph.recalcBounds(glyf)
+            top = getattr(glyph, "yMax", 0)
+        else:
+            bounds = strings[name].calcBounds(strings)
+            top = round(bounds[3]) if bounds else 0
+        vmtx[name] = (upm, origin - top)
+        if vorg is not None:
+            vorg[name] = origin
+
+
 def _copy_vertical_metrics(font: TTFont, src_name: str, dst_name: str) -> None:
     """Copy vertical metrics from one glyph slot to another in the same font."""
     if "vmtx" in font and src_name in font["vmtx"].metrics:
@@ -5346,6 +5373,10 @@ def merge_fonts(config: dict) -> str:
     # NOTE: the CFF case doesn't need extra normalization here. The base is
     # always a CFF font (we never convert TT→CFF), so all hmtx entries
     # already exist — the merge only overwrote outlines in place.
+
+    # Use final outline bounds and output units, after base metric scaling.
+    if lat_font and "vmtx" not in lat_font and "vmtx" in merged:
+        _synthesize_vertical_metrics(merged, copied)
 
     # Step 12: Sanitise name table — Google Fonts-style output relies on
     # Windows Unicode records, so drop all Macintosh-platform records carried

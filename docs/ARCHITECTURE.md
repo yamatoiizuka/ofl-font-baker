@@ -185,11 +185,19 @@ cross-codepoint protection may rename Inter's U+2026 glyph to
 SingleSubst mapping to `ellipsis.sub`, the replacement glyph falls out
 of vertical shaping even though the codepoint is still present.
 
-Therefore every base-derived or base-overlapping rename also carries:
+Base-derived duplicates retain their original `vmtx` and `VORG` entries.
+Renamed replacements also inherit `vert` and `vrt2` SingleSubst mappings.
 
-- `vmtx` rows
-- `VORG` origin records when present
-- `vert` / `vrt2` SingleSubst mappings for renamed inputs
+When the output has `vmtx` and the sub font lacks it, every copied sub
+glyph uses one em of advance and a common vertical origin. Center the
+output typographic line in the em using
+`round((UPM + sTypoAscender + sTypoDescender) / 2)` (use signed
+`hhea` ascent and descent if OS/2 is absent). Subtract the final
+glyph's yMax, or zero for an empty glyph, to get its top side bearing.
+Use the same origin in VORG when present. This supersedes copying a
+replaced glyph's top side bearing, which depends on its old outline.
+Copied components and composites share the same vertical advance and
+origin. Vertical synthesis leaves TrueType `USE_MY_METRICS` flags unchanged.
 
 The rename strategy remains necessary: without splitting shared glyph
 slots, replacing one codepoint would still corrupt collateral CJK

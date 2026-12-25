@@ -158,3 +158,28 @@ def test_gdef_remaps_marks_and_keeps_base_lookup_ids():
     base_type, base_set, sub_type, sub_set = merged["GPOS"].table.LookupList.Lookup
     assert (base_type.LookupFlag, base_set.MarkFilteringSet) == (0x100, 0)
     assert (sub_type.LookupFlag, sub_set.MarkFilteringSet) == (0x200, 1)
+
+
+def test_composites_keep_metric_inheritance_and_share_vertical_origin():
+    from fontTools.ttLib.tables._g_l_y_f import USE_MY_METRICS
+
+    font = _merge_full()
+    glyf = font["glyf"]
+
+    def origin(name):
+        return getattr(glyf[name], "yMax", 0) + font["vmtx"][name][1]
+
+    cmap = font.getBestCmap()
+    for char, base in (("i", "ı"), ("é", "e")):
+        name, ref = cmap[ord(char)], cmap[ord(base)]
+        assert origin(name) == origin(ref)
+        component, = [c for c in glyf[name].components if c.glyphName == ref]
+        assert component.flags & USE_MY_METRICS
+
+    # Horizontal discrepancies are outside vertical synthesis.
+    import merge_fonts as mf
+    name, ref = cmap[ord("i")], cmap[ord("ı")]
+    advance, lsb = font["hmtx"][name]
+    font["hmtx"][name] = advance + 1, lsb
+    mf._synthesize_vertical_metrics(font, [name, ref])
+    assert any(c.flags & USE_MY_METRICS for c in glyf[name].components)
