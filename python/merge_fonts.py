@@ -31,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from typing import NamedTuple
 
 from fontTools.misc.timeTools import timestampNow
@@ -2471,6 +2472,88 @@ def _strip_latin_first_from_pairpos(lookup, lat_glyph_names: set):
                 }
 
 
+def _merge_gdef(sub, merged, name_map, owned):
+    """Import surviving classes and return sub lookup ID translations."""
+    from fontTools.ttLib.tables import otTables
+
+    if not sub or "GDEF" not in sub:
+        return {}, 0
+    source = sub["GDEF"].table
+    target = merged["GDEF"].table if "GDEF" in merged else None
+    classes = {}
+
+    # Attachment types occupy the high byte of LookupFlag. Keep the base
+    # namespace stable even when the two fonts assign the same number.
+    types = {}
+    for field in ("GlyphClassDef", "MarkAttachClassDef"):
+        src = getattr(source, field, None)
+        if not src:
+            continue
+        dst = getattr(target, field, None)
+        if dst is None:
+            dst = otTables.ClassDef()
+            dst.classDefs = {}
+            # An explicit GlyphClassDef replaces shaper inference. Recover
+            # only Unicode marks for base slots without source classes.
+            if field == "GlyphClassDef" and "cmap" in merged:
+                dst.classDefs = {
+                    name: 3 for cp, name in build_cmap(merged).items()
+                    if unicodedata.category(chr(cp)) in ("Mn", "Mc", "Me")
+                }
+        # Reserve base IDs even if their last member was replaced: base
+        # lookups can still refer to them. Omitted source members are class 0.
+        used = set(dst.classDefs.values())
+        for name in owned:
+            dst.classDefs.pop(name, None)
+        for glyph, value in src.classDefs.items():
+            if field == "MarkAttachClassDef" and value:
+                if value not in types:
+                    new = value
+                    if new in used:
+                        new = next((i for i in range(1, 256) if i not in used), None)
+                        if new is None:
+                            raise ValueError("Too many GDEF mark attachment classes")
+                    types[value] = new
+                    used.add(new)
+                value = types[value]
+            name = name_map.get(glyph, glyph)
+            if name in owned:
+                dst.classDefs[name] = value
+        if dst.classDefs:
+            classes[field] = dst
+
+    sets = getattr(source, "MarkGlyphSetsDef", None)
+    coverages = sets.Coverage if sets else []
+    if not classes and not coverages:
+        return types, 0
+    if target is None:
+        target = otTables.GDEF()
+        target.Version = 0x00010000
+        target.GlyphClassDef = target.MarkAttachClassDef = None
+        target.AttachList = target.LigCaretList = None
+        merged["GDEF"] = newTable("GDEF")
+        merged["GDEF"].table = target
+    for field, dst in classes.items():
+        setattr(target, field, dst)
+
+    if not coverages:
+        return types, 0
+    if not getattr(target, "MarkGlyphSetsDef", None):
+        target.Version = max(target.Version, 0x00010002)
+        target.MarkGlyphSetsDef = otTables.MarkGlyphSetsDef()
+        target.MarkGlyphSetsDef.MarkSetTableFormat = 1
+        target.MarkGlyphSetsDef.Coverage = []
+    dest = target.MarkGlyphSetsDef
+    offset = len(dest.Coverage)
+    for coverage in coverages:
+        new = otTables.Coverage()
+        names = {name_map.get(g, g) for g in coverage.glyphs}
+        new.glyphs = sorted(names & owned, key=merged.getGlyphID)
+        dest.Coverage.append(new)
+    dest.MarkSetCount = len(dest.Coverage)
+    return types, offset
+
+
 def merge_feature_tables(lat_font: TTFont, jp_font: TTFont, merged: TTFont,
                          lat_scale: float = 1.0, lat_baseline: float = 0,
                          lat_name_map: dict = None,
@@ -2515,6 +2598,8 @@ def merge_feature_tables(lat_font: TTFont, jp_font: TTFont, merged: TTFont,
         lat_glyph_names = set(lat_font.getGlyphOrder()) if lat_font else set()
     preserved_lat_names = preserved_lat_names or set()
 
+    types, offset = _merge_gdef(lat_font, merged, lat_name_map or {}, lat_glyph_names)
+    private_copy = bool(lat_name_map or offset or any(k != v for k, v in types.items()))
     for table_tag in ('GSUB', 'GPOS'):
         lat_table = lat_font.get(table_tag) if (
             lat_font and append_lat_lookups) else None
@@ -2522,16 +2607,23 @@ def merge_feature_tables(lat_font: TTFont, jp_font: TTFont, merged: TTFont,
 
         # If we need to rename Latin glyphs, deep-copy the Latin table first
         # so the original lat_font (used later by reconcile_tables) is untouched.
-        if lat_table and lat_name_map:
+        if lat_table and private_copy:
             lat_table = copy.deepcopy(lat_table)
-            if lat_table.table:
+            if lat_table.table and lat_name_map:
                 _rename_glyphs_in_ot_table(lat_table.table, lat_name_map)
+            if (types or offset) and lat_table.table and lat_table.table.LookupList:
+                for lookup in lat_table.table.LookupList.Lookup:
+                    kind = lookup.LookupFlag >> 8
+                    if kind in types:
+                        lookup.LookupFlag = (lookup.LookupFlag & 0xFF) | (types[kind] << 8)
+                    if lookup.LookupFlag & 0x10:
+                        lookup.MarkFilteringSet += offset
 
         if not lat_table and not jp_table:
             continue
 
         if not jp_table and lat_table:
-            merged[table_tag] = lat_table if lat_name_map else copy.deepcopy(lat_table)
+            merged[table_tag] = lat_table if private_copy else copy.deepcopy(lat_table)
             continue
 
         if not lat_table:
@@ -2563,7 +2655,7 @@ def merge_feature_tables(lat_font: TTFont, jp_font: TTFont, merged: TTFont,
                            table_tag, lat_glyph_names,
                            lat_scale=lat_scale, lat_baseline=lat_baseline,
                            preserved_lat_names=preserved_lat_names,
-                           copy_lat_lookups=not lat_name_map)
+                           copy_lat_lookups=not private_copy)
 
 
 def _filter_subordinate_lookups(table, lat_glyph_names: set):
@@ -5108,7 +5200,8 @@ def merge_fonts(config: dict) -> str:
             # reference remap + feature/LangSys cleanup with non-trivial
             # regression risk. Out of scope for the initial CJK-promotion
             # fix; tracked as a follow-up.
-            merge_feature_tables(None, jp_font, merged,
+            merge_feature_tables(lat_font, jp_font, merged,
+                                 lat_name_map=lat_to_merged_name,
                                  lat_scale=final_lat_scale, lat_baseline=lat_baseline,
                                  append_lat_lookups=False,
                                  preserved_lat_names=cross_codepoint_lat_renames,

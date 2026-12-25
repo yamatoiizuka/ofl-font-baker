@@ -376,6 +376,18 @@ Keep the first available FeatureParams in base then sub order, including
 its source for name ID remapping. Explicit sub CJK language systems
 contribute directly. The promotion rules apply to additional Latin features.
 
+### GDEF classes and mark sets
+
+Map sub-font glyph and mark attachment classes to the copied glyph names.
+Replaced slots use sub classes. Retained base glyphs keep their classes.
+When importing GlyphClassDef into a base without one, assign class 3
+to retained base glyphs mapped from Unicode marks (Mn, Mc, Me). Leave
+other base glyphs unclassified. A missing combining mark can then take
+the advance of the missing glyph. Reserve attachment types even for
+classes with no surviving members. Append mark filtering sets in
+source order and remap sub-font lookup references to the new set indices
+and attachment types. Base lookup flags and set indices stay unchanged.
+
 ### Latin User Features Reachable from CJK Scripts
 
 Apps such as Adobe Illustrator may shape mixed Latin/CJK runs through
