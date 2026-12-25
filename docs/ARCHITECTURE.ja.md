@@ -359,29 +359,16 @@ Extension-wrapped type 1 を含む LookupType 1 のみで、mapping entry を削
 Coverage を更新し、空になった subtable は取り除くが、LookupList の index は
 変更しない。
 
-### `ccmp` の重複タグ排除
+### GSUB と GPOS の共有タグ
 
-kern を `latn` 配下で壊していた shadowing パターン（HarfBuzz は重複タグの
-最初のレコードしか発火させない）は、GSUB 側の `ccmp` でも同じように起きる。
-Pan-CJK 書体は独自の `ccmp` を `latn` 配下に持つので、マージ後の LangSys
-には `ccmp` が 2 本ぶら下がり、HB は JP 側だけ走らせる。Latin フォントの
-case-sensitive 結合マーク規則（`gravecomb → gravecomb.case` 等）が発火
-しなくなり、`M̀` / `Ê̄` は大文字に対する `.case` フォームを失う。
-
-`GSUB_LATN_DEDUPE_TAGS` は GPOS と同じ dedupe ルールを明示的 Latin script
-で適用する GSUB タグの一覧。検証済みメンバー: `ccmp`（Latin case-sensitive
-結合マーク）と `dlig`（Inter の chain context 形式 `f → f.i` / `r → f.1`
-/ `t → t.1` 系 — エントリ単位の strip では JP の Latin 入力リガチャは
-空になるが、JP `dlig` の *feature record* 自体は依然として `latn` の下で
-Inter の lookup を shadowing する）。`aalt` その他の GSUB 共有タグは
-従来通り両方残す — JP 側の `aalt` は CJK glyph 用に `latn` から到達可能
-である必要がある (Issue #2 #6)。
-
-dedupe は **LangSys 単位** で判定する。つまり Latin 側が *現在の* LangSys
-に同じタグを実際に持っている場合だけ落とす。Latin font が当該 explicit
-Latin script の LangSys を持たない場合（例: Latin サブが Greek 非対応
-なのに base に grek LangSys がある場合）、JP 側 `ccmp` はそのまま残る
-— shadowing する相手がいないため。
+言語系ごとに同じタグの機能を 1 本にまとめ、参照する lookup を base、sub
+の順に重複なく登録する。他の言語系と共有するレコードは変更せず、統合結果を
+再利用する。sub にない script（ギリシャ文字、キリル文字など）には sub の
+DFLT を使う。CJK には後述の選択的な昇格規則を適用する。必須機能は必須枠に
+残し、異なるタグが競合したときは base を優先する。
+FeatureParams は base にあれば優先し、なければ sub のものを使う。
+名前 ID の振り直しには採用元の情報を引き継ぐ。sub が CJK の言語系を
+明示している場合はその機能も統合し、昇格規則は追加の Latin 機能に適用する。
 
 ### CJK script から到達可能にする Latin ユーザー機能
 
@@ -426,7 +413,7 @@ PR で対応するのが安全と判断した。Subset CID merge
 が効く。
 
 事前計算は `_merge_ot_table_v2` 内で 1 度だけ行い、
-`cjk_extra_lat_features` として `_build_lang_sys` に渡す。各 CJK
+`extras` として `_build_lang_sys` に渡す。各 CJK
 LangSys の挙動:
 
 - allowlist タグが JP 側に存在しない場合: Latin feature record をその
@@ -437,7 +424,7 @@ LangSys の挙動:
   `latn` で潰したのと同じパターン）。代わりに **JP lookup + Latin
   lookup の合成 FeatureRecord** を新たに 1 本作って merged
   FeatureList に追加し、当該 LangSys はそれを参照する（元の JP
-  record は触らない）。同じ `(jp_idx, lat_idx)` の組み合わせを必要
+  record は触らない）。同じ `tuple(dict.fromkeys(indices))` の組み合わせを必要
   とする他の LangSys 用に cache する。これにより Latin の named-only
   lookup（例: `latn/JPN ` 専用 `tnum`）が、同じ JP record を index
   で共有している `kana/dflt` 等に leak しない。
