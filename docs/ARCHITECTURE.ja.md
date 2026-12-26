@@ -184,12 +184,17 @@ cross-codepoint 保護によって Inter の U+2026 が `ellipsis.sub` に
 SingleSubst を `ellipsis.sub` にもコピーしないと、codepoint は残って
 いても縦組み shaping から外れる。
 
-したがって、base 由来または base codepoint と重なるリネームでは
-以下も追従させる。
+base 由来の複製には元の `vmtx` と `VORG` を引き継ぐ。リネームした
+置換先にも `vert` と `vrt2` の SingleSubst を引き継ぐ。
 
-- `vmtx` row
-- `VORG` origin record（存在する場合）
-- `vert` / `vrt2` の SingleSubst mapping（リネームされた入力 glyph 用）
+出力に `vmtx` があり、追加フォントにない場合、コピーした全グリフの
+縦送りを 1 em に統一する。出力の組版用の行の中心が em の中央に来るように、
+縦原点を `round((UPM + sTypoAscender + sTypoDescender) / 2)` とする。
+OS/2 がない場合は `hhea` の ascent と descent を符号付きで用いる。
+置換前の輪郭に依存する上余白の保持よりも共通の原点を優先し、原点から
+変形後の yMax（空グリフは 0）を引いて上余白を求める。VORG があれば
+同じ原点を設定する。コピーした部品と合成グリフの縦送りと縦原点は
+共通になる。縦メトリクスの合成時に TrueType の `USE_MY_METRICS` は変更しない。
 
 リネーム戦略自体は引き続き必要である。共有 glyph slot を分割しないと、
 ある codepoint だけを置換したつもりでも、同じ base glyph を共有していた
@@ -359,29 +364,28 @@ Extension-wrapped type 1 を含む LookupType 1 のみで、mapping entry を削
 Coverage を更新し、空になった subtable は取り除くが、LookupList の index は
 変更しない。
 
-### `ccmp` の重複タグ排除
+### GSUB と GPOS の共有タグ
 
-kern を `latn` 配下で壊していた shadowing パターン（HarfBuzz は重複タグの
-最初のレコードしか発火させない）は、GSUB 側の `ccmp` でも同じように起きる。
-Pan-CJK 書体は独自の `ccmp` を `latn` 配下に持つので、マージ後の LangSys
-には `ccmp` が 2 本ぶら下がり、HB は JP 側だけ走らせる。Latin フォントの
-case-sensitive 結合マーク規則（`gravecomb → gravecomb.case` 等）が発火
-しなくなり、`M̀` / `Ê̄` は大文字に対する `.case` フォームを失う。
+言語系ごとに同じタグの機能を 1 本にまとめ、参照する lookup を base、sub
+の順に重複なく登録する。他の言語系と共有するレコードは変更せず、統合結果を
+再利用する。sub にない script（ギリシャ文字、キリル文字など）には sub の
+DFLT を使う。CJK には後述の選択的な昇格規則を適用する。必須機能は必須枠に
+残し、異なるタグが競合したときは base を優先する。
+FeatureParams は base にあれば優先し、なければ sub のものを使う。
+名前 ID の振り直しには採用元の情報を引き継ぐ。sub が CJK の言語系を
+明示している場合はその機能も統合し、昇格規則は追加の Latin 機能に適用する。
 
-`GSUB_LATN_DEDUPE_TAGS` は GPOS と同じ dedupe ルールを明示的 Latin script
-で適用する GSUB タグの一覧。検証済みメンバー: `ccmp`（Latin case-sensitive
-結合マーク）と `dlig`（Inter の chain context 形式 `f → f.i` / `r → f.1`
-/ `t → t.1` 系 — エントリ単位の strip では JP の Latin 入力リガチャは
-空になるが、JP `dlig` の *feature record* 自体は依然として `latn` の下で
-Inter の lookup を shadowing する）。`aalt` その他の GSUB 共有タグは
-従来通り両方残す — JP 側の `aalt` は CJK glyph 用に `latn` から到達可能
-である必要がある (Issue #2 #6)。
+### GDEF の分類とマーク集合
 
-dedupe は **LangSys 単位** で判定する。つまり Latin 側が *現在の* LangSys
-に同じタグを実際に持っている場合だけ落とす。Latin font が当該 explicit
-Latin script の LangSys を持たない場合（例: Latin サブが Greek 非対応
-なのに base に grek LangSys がある場合）、JP 側 `ccmp` はそのまま残る
-— shadowing する相手がいないため。
+追加フォントのグリフ分類とマーク接続クラスをコピー先のグリフ名に対応付け、
+置換した字には sub の分類を使う。base に残る字は元の分類を保つ。
+base に GlyphClassDef がない場合は sub から取り込む際に、base に残る字の
+うち cmap で Unicode のマーク（Mn、Mc、Me）に対応する字だけをクラス 3
+にする。ほかの字は未分類とする。このため、欠字になった結合記号には欠字の
+送りが付くことがある。残る字がない接続クラスにも番号を割り当てる。
+マーク集合は入力順に追記する。追加フォントの
+lookup の参照先を新しい集合番号と接続クラス番号に合わせる。base の
+lookup フラグと集合番号は維持する。
 
 ### CJK script から到達可能にする Latin ユーザー機能
 
@@ -426,7 +430,7 @@ PR で対応するのが安全と判断した。Subset CID merge
 が効く。
 
 事前計算は `_merge_ot_table_v2` 内で 1 度だけ行い、
-`cjk_extra_lat_features` として `_build_lang_sys` に渡す。各 CJK
+`extras` として `_build_lang_sys` に渡す。各 CJK
 LangSys の挙動:
 
 - allowlist タグが JP 側に存在しない場合: Latin feature record をその
@@ -437,7 +441,7 @@ LangSys の挙動:
   `latn` で潰したのと同じパターン）。代わりに **JP lookup + Latin
   lookup の合成 FeatureRecord** を新たに 1 本作って merged
   FeatureList に追加し、当該 LangSys はそれを参照する（元の JP
-  record は触らない）。同じ `(jp_idx, lat_idx)` の組み合わせを必要
+  record は触らない）。同じ `tuple(dict.fromkeys(indices))` の組み合わせを必要
   とする他の LangSys 用に cache する。これにより Latin の named-only
   lookup（例: `latn/JPN ` 専用 `tnum`）が、同じ JP record を index
   で共有している `kana/dflt` 等に leak しない。

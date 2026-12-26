@@ -31,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import unicodedata
 from typing import NamedTuple
 
 from fontTools.misc.timeTools import timestampNow
@@ -1211,6 +1212,33 @@ def transform_tt_glyph_inplace(font: TTFont, glyph_name: str,
     if glyph_name in hmtx.metrics:
         aw, lsb = hmtx.metrics[glyph_name]
         hmtx.metrics[glyph_name] = (int(round(aw * scale)), int(round(lsb * scale)))
+
+
+def _synthesize_vertical_metrics(font, copied):
+    """Center the output typographic line in one em, keeping a common baseline."""
+    upm = font["head"].unitsPerEm
+    os2 = font.get("OS/2")
+    if os2:
+        center = (os2.sTypoAscender + os2.sTypoDescender) / 2
+    else:
+        center = (font["hhea"].ascent + font["hhea"].descent) / 2
+    origin = round(upm / 2 + center)
+    glyf = font.get("glyf")
+    vmtx = font["vmtx"].metrics
+    vorg = font.get("VORG")
+    if glyf is None:
+        strings = font["CFF "].cff.topDictIndex[0].CharStrings
+    for name in copied:
+        if glyf is not None:
+            glyph = glyf[name]
+            glyph.recalcBounds(glyf)
+            top = getattr(glyph, "yMax", 0)
+        else:
+            bounds = strings[name].calcBounds(strings)
+            top = round(bounds[3]) if bounds else 0
+        vmtx[name] = (upm, origin - top)
+        if vorg is not None:
+            vorg[name] = origin
 
 
 def _copy_vertical_metrics(font: TTFont, src_name: str, dst_name: str) -> None:
@@ -2471,6 +2499,88 @@ def _strip_latin_first_from_pairpos(lookup, lat_glyph_names: set):
                 }
 
 
+def _merge_gdef(sub, merged, name_map, owned):
+    """Import surviving classes and return sub lookup ID translations."""
+    from fontTools.ttLib.tables import otTables
+
+    if not sub or "GDEF" not in sub:
+        return {}, 0
+    source = sub["GDEF"].table
+    target = merged["GDEF"].table if "GDEF" in merged else None
+    classes = {}
+
+    # Attachment types occupy the high byte of LookupFlag. Keep the base
+    # namespace stable even when the two fonts assign the same number.
+    types = {}
+    for field in ("GlyphClassDef", "MarkAttachClassDef"):
+        src = getattr(source, field, None)
+        if not src:
+            continue
+        dst = getattr(target, field, None)
+        if dst is None:
+            dst = otTables.ClassDef()
+            dst.classDefs = {}
+            # An explicit GlyphClassDef replaces shaper inference. Recover
+            # only Unicode marks for base slots without source classes.
+            if field == "GlyphClassDef" and "cmap" in merged:
+                dst.classDefs = {
+                    name: 3 for cp, name in build_cmap(merged).items()
+                    if unicodedata.category(chr(cp)) in ("Mn", "Mc", "Me")
+                }
+        # Reserve base IDs even if their last member was replaced: base
+        # lookups can still refer to them. Omitted source members are class 0.
+        used = set(dst.classDefs.values())
+        for name in owned:
+            dst.classDefs.pop(name, None)
+        for glyph, value in src.classDefs.items():
+            if field == "MarkAttachClassDef" and value:
+                if value not in types:
+                    new = value
+                    if new in used:
+                        new = next((i for i in range(1, 256) if i not in used), None)
+                        if new is None:
+                            raise ValueError("Too many GDEF mark attachment classes")
+                    types[value] = new
+                    used.add(new)
+                value = types[value]
+            name = name_map.get(glyph, glyph)
+            if name in owned:
+                dst.classDefs[name] = value
+        if dst.classDefs:
+            classes[field] = dst
+
+    sets = getattr(source, "MarkGlyphSetsDef", None)
+    coverages = sets.Coverage if sets else []
+    if not classes and not coverages:
+        return types, 0
+    if target is None:
+        target = otTables.GDEF()
+        target.Version = 0x00010000
+        target.GlyphClassDef = target.MarkAttachClassDef = None
+        target.AttachList = target.LigCaretList = None
+        merged["GDEF"] = newTable("GDEF")
+        merged["GDEF"].table = target
+    for field, dst in classes.items():
+        setattr(target, field, dst)
+
+    if not coverages:
+        return types, 0
+    if not getattr(target, "MarkGlyphSetsDef", None):
+        target.Version = max(target.Version, 0x00010002)
+        target.MarkGlyphSetsDef = otTables.MarkGlyphSetsDef()
+        target.MarkGlyphSetsDef.MarkSetTableFormat = 1
+        target.MarkGlyphSetsDef.Coverage = []
+    dest = target.MarkGlyphSetsDef
+    offset = len(dest.Coverage)
+    for coverage in coverages:
+        new = otTables.Coverage()
+        names = {name_map.get(g, g) for g in coverage.glyphs}
+        new.glyphs = sorted(names & owned, key=merged.getGlyphID)
+        dest.Coverage.append(new)
+    dest.MarkSetCount = len(dest.Coverage)
+    return types, offset
+
+
 def merge_feature_tables(lat_font: TTFont, jp_font: TTFont, merged: TTFont,
                          lat_scale: float = 1.0, lat_baseline: float = 0,
                          lat_name_map: dict = None,
@@ -2515,6 +2625,8 @@ def merge_feature_tables(lat_font: TTFont, jp_font: TTFont, merged: TTFont,
         lat_glyph_names = set(lat_font.getGlyphOrder()) if lat_font else set()
     preserved_lat_names = preserved_lat_names or set()
 
+    types, offset = _merge_gdef(lat_font, merged, lat_name_map or {}, lat_glyph_names)
+    private_copy = bool(lat_name_map or offset or any(k != v for k, v in types.items()))
     for table_tag in ('GSUB', 'GPOS'):
         lat_table = lat_font.get(table_tag) if (
             lat_font and append_lat_lookups) else None
@@ -2522,16 +2634,23 @@ def merge_feature_tables(lat_font: TTFont, jp_font: TTFont, merged: TTFont,
 
         # If we need to rename Latin glyphs, deep-copy the Latin table first
         # so the original lat_font (used later by reconcile_tables) is untouched.
-        if lat_table and lat_name_map:
+        if lat_table and private_copy:
             lat_table = copy.deepcopy(lat_table)
-            if lat_table.table:
+            if lat_table.table and lat_name_map:
                 _rename_glyphs_in_ot_table(lat_table.table, lat_name_map)
+            if (types or offset) and lat_table.table and lat_table.table.LookupList:
+                for lookup in lat_table.table.LookupList.Lookup:
+                    kind = lookup.LookupFlag >> 8
+                    if kind in types:
+                        lookup.LookupFlag = (lookup.LookupFlag & 0xFF) | (types[kind] << 8)
+                    if lookup.LookupFlag & 0x10:
+                        lookup.MarkFilteringSet += offset
 
         if not lat_table and not jp_table:
             continue
 
         if not jp_table and lat_table:
-            merged[table_tag] = lat_table if lat_name_map else copy.deepcopy(lat_table)
+            merged[table_tag] = lat_table if private_copy else copy.deepcopy(lat_table)
             continue
 
         if not lat_table:
@@ -2563,7 +2682,7 @@ def merge_feature_tables(lat_font: TTFont, jp_font: TTFont, merged: TTFont,
                            table_tag, lat_glyph_names,
                            lat_scale=lat_scale, lat_baseline=lat_baseline,
                            preserved_lat_names=preserved_lat_names,
-                           copy_lat_lookups=not lat_name_map)
+                           copy_lat_lookups=not private_copy)
 
 
 def _filter_subordinate_lookups(table, lat_glyph_names: set):
@@ -2650,33 +2769,8 @@ def _reindex_table(ot, kept_lookup_indices: list):
     ot.LookupList.LookupCount = len(ot.LookupList.Lookup)
 
 
-# Latin-oriented scripts use EN features
-LATIN_SCRIPTS = {'latn', 'DFLT', 'cyrl', 'grek'}
-EXPLICIT_LATIN_SCRIPTS = LATIN_SCRIPTS - {'DFLT'}
 # CJK scripts use JP features
 CJK_SCRIPTS = {'kana', 'hani', 'hang', 'bopo', 'yi  '}
-
-# GSUB feature tags whose JP-side record shadows the Latin-side record
-# under explicit Latin scripts in HarfBuzz, mirroring the GPOS dedupe
-# (`kern` / `mark` / `mkmk`).
-#
-# - `ccmp`: verified by `M̀` / `Ê̄` shaping — JP `ccmp` fires
-#   first under `latn` and keeps Latin's `gravecomb → gravecomb.case`
-#   / `uni0304 → uni0304.case` rules from running.
-# - `dlig`: verified with Inter (Variable) + Noto Sans JP — Inter's
-#   chain-context dlig (`f → f.i` before `i`, `r → f.1` after `r`,
-#   `t → t.1` between two `t`s, etc.) never fires in the merged font
-#   because the JP `dlig` feature record sits ahead of Inter's under
-#   `latn`. The per-entry strip (`_strip_latin_only_ligatures`) empties
-#   JP's Latin-input entries but the *feature record* itself still
-#   shadows. Dedupe at the LangSys level so Inter's dlig fires.
-#
-# Other GSUB shared tags intentionally keep both records: JP-side
-# `aalt` for CJK glyphs needs to remain reachable under `latn` (Issue
-# #2 #6), and other tags either follow the same per-entry strip or
-# haven't been observed shadowing.
-GSUB_LATN_DEDUPE_TAGS = frozenset({'ccmp', 'dlig'})
-
 
 # Restricted to explicit user-selected Latin/sub features. Default-on,
 # context-sensitive, or semantically special GSUB tags (`calt`, `liga`,
@@ -2850,193 +2944,59 @@ def _sub_feature_strictly_safe_for_cjk_default_promotion(
         feat_record, merged_lookups, sub_owned_glyphs)
 
 
-def _build_lang_sys(jp_lang_sys, lat_lang_sys, script_tag, table_tag,
-                    jp_feat_index_map, lat_feat_index_map,
-                    jp_feature_records, lat_feature_records,
-                    cjk_extra_lat_features=None,
-                    merged_feature_records=None,
-                    combined_record_cache=None):
-    """Build a merged LangSys with correct feature references.
-
-    Parameters:
-        jp_lang_sys: Japanese LangSys object (or None)
-        lat_lang_sys: Latin LangSys object (or None)
-        script_tag: OpenType script tag (e.g. 'latn', 'kana')
-        table_tag: 'GSUB' or 'GPOS'
-        jp_feat_index_map: old JP feature index -> new merged feature index
-        lat_feat_index_map: old EN feature index -> new merged feature index
-        jp_feature_records: JP FeatureList.FeatureRecord (for tag lookup)
-        lat_feature_records: EN FeatureList.FeatureRecord (for tag lookup)
-        cjk_extra_lat_features: list of (tag, new_merged_idx) for Latin/sub
-            features promoted into CJK LangSys records. This includes
-            allowlisted explicit user features (ss02, tnum, ...) and strict
-            sub-font-confined GSUB features such as calt, liga, ccmp, case,
-            and dlig. Only consulted when script_tag is in CJK_SCRIPTS.
-        merged_feature_records: the merged FeatureList.FeatureRecord list
-            (jp_features + lat_features, in the same order as the merged
-            FeatureList). Required to support the duplicate-tag merge in
-            CJK_SCRIPTS: when a promoted tag already lives on the JP
-            side of the current LangSys, a fresh combined FeatureRecord
-            (JP lookups + Latin lookups) is appended to this list and the
-            LangSys references the new index. The original JP record is
-            left untouched, so a Latin named-only lookup never leaks into
-            the JP DefaultLangSys (or any other LangSys that shares the
-            same JP record by index).
-        combined_record_cache: dict keyed by (jp_merged_idx, lat_merged_idx)
-            mapping to the cached combined FeatureRecord index. Lets every
-            LangSys that needs the same combination reuse the same
-            appended record.
-    """
+def _build_lang_sys(jp_lang_sys, lat_lang_sys, jp_feat_index_map,
+                    lat_feat_index_map, records, cache, extras):
+    """Combine only features reachable in this language, one record per tag."""
     from fontTools.ttLib.tables import otTables
 
-    new_lang_sys = otTables.LangSys()
-    new_lang_sys.ReqFeatureIndex = 0xFFFF
-    new_lang_sys.LookupOrder = None
+    groups = {}
+    required = None
+    for lang, mapping in ((jp_lang_sys, jp_feat_index_map),
+                          (lat_lang_sys, lat_feat_index_map)):
+        if lang is None:
+            continue
+        req = getattr(lang, 'ReqFeatureIndex', 0xFFFF)
+        for old in [req] + list(lang.FeatureIndex or []):
+            if old == 0xFFFF or old not in mapping:
+                continue
+            index = mapping[old]
+            tag = records[index].FeatureTag
+            groups.setdefault(tag, []).append(index)
+            # OpenType has one required slot. Prefer the base on conflict.
+            if old == req and required is None:
+                required = tag
+    for tag, index in extras:
+        groups.setdefault(tag, []).append(index)
 
-    feat_indices = []
-
-    # Tags that the Latin side actually contributes through *this* LangSys.
-    # The shadowing dedupe must compare per-LangSys, not table-globally:
-    # otherwise an explicit Latin script that the Latin font doesn't even
-    # define (e.g. `grek` when TikTok Sans has no Greek LangSys) would
-    # still drop JP-side features just because the tag exists somewhere
-    # else on the Latin side.
-    lat_tags_in_langsys = set()
-    if lat_lang_sys and lat_lang_sys.FeatureIndex:
-        for old_idx in lat_lang_sys.FeatureIndex:
-            if 0 <= old_idx < len(lat_feature_records):
-                lat_tags_in_langsys.add(lat_feature_records[old_idx].FeatureTag)
-
-    if script_tag in CJK_SCRIPTS:
-        # CJK script: use JP features, plus narrow Latin-side promotions so
-        # apps that shape mixed Latin/CJK runs through a CJK LangSys can still
-        # reach them. Explicit user features use the allowlist; default-on /
-        # context-sensitive Latin tags stay excluded unless they pass the
-        # separate strict sub-font-confined GSUB policy.
-        jp_tags_in_langsys = set()
-        jp_tag_to_merged_idx = {}
-        if jp_lang_sys and jp_lang_sys.FeatureIndex:
-            for old_idx in jp_lang_sys.FeatureIndex:
-                if old_idx in jp_feat_index_map:
-                    merged_idx = jp_feat_index_map[old_idx]
-                    feat_indices.append(merged_idx)
-                    if old_idx < len(jp_feature_records):
-                        tag = jp_feature_records[old_idx].FeatureTag
-                        jp_tags_in_langsys.add(tag)
-                        jp_tag_to_merged_idx.setdefault(tag, merged_idx)
-        # Latin-side promoted features live under Latin's `latn`/`DFLT`
-        # LangSys, not the (typically nonexistent) Latin `kana`/`hani`
-        # LangSys, so iterate the pre-computed list collected in
-        # `_merge_ot_table_v2` rather than `lat_lang_sys` (which is None for
-        # CJK script tags).
-        if table_tag == 'GSUB' and cjk_extra_lat_features:
-            for tag, new_idx in cjk_extra_lat_features:
-                if tag not in jp_tags_in_langsys:
-                    feat_indices.append(new_idx)
-                    continue
-                # Duplicate tag: HarfBuzz would only fire one of two
-                # same-tag records (the shadowing pattern that bites `tnum`
-                # under CJK and GSUB_LATN_DEDUPE_TAGS under `latn`). Instead
-                # of dropping the Latin promotion *or* mutating the shared JP
-                # record (which would leak the Latin lookups into
-                # every LangSys that references the same JP record by
-                # index — for example a Latin named-only `tnum`
-                # leaking into `kana/dflt`), build a fresh combined
-                # FeatureRecord (JP lookups + Latin lookups), cache it
-                # by `(jp_idx, lat_idx)` so other LangSys reuse it, and
-                # have this LangSys reference the combined index in
-                # place of the bare JP one.
-                if (merged_feature_records is None
-                        or combined_record_cache is None):
-                    continue
-                jp_merged_idx = jp_tag_to_merged_idx.get(tag)
-                if jp_merged_idx is None:
-                    continue
-                if jp_merged_idx >= len(merged_feature_records):
-                    continue
-                if new_idx >= len(merged_feature_records):
-                    continue
-                cache_key = (jp_merged_idx, new_idx)
-                combined_idx = combined_record_cache.get(cache_key)
-                if combined_idx is None:
-                    jp_rec = merged_feature_records[jp_merged_idx]
-                    lat_rec = merged_feature_records[new_idx]
-                    combined_rec = copy.deepcopy(jp_rec)
-                    seen = set(combined_rec.Feature.LookupListIndex or [])
-                    for li in (lat_rec.Feature.LookupListIndex or []):
-                        if li not in seen:
-                            combined_rec.Feature.LookupListIndex.append(li)
-                            seen.add(li)
-                    combined_rec.Feature.LookupCount = len(
-                        combined_rec.Feature.LookupListIndex)
-                    combined_idx = len(merged_feature_records)
-                    merged_feature_records.append(combined_rec)
-                    combined_record_cache[cache_key] = combined_idx
-                # Replace the bare JP index in feat_indices with the
-                # combined index. (feat_indices was filled in the JP
-                # loop above; replace the first occurrence.)
-                for i, fi in enumerate(feat_indices):
-                    if fi == jp_merged_idx:
-                        feat_indices[i] = combined_idx
-                        break
-    elif script_tag in LATIN_SCRIPTS:
-        # Latin script: use EN features, plus JP CJK-only features
-        # (some features like vert, vrt2 should still be available)
-        if lat_lang_sys and lat_lang_sys.FeatureIndex:
-            for old_idx in lat_lang_sys.FeatureIndex:
-                if old_idx in lat_feat_index_map:
-                    feat_indices.append(lat_feat_index_map[old_idx])
-        # Also add JP features. When a tag is shared with the Latin font
-        # (e.g. both define `dlig` or `aalt`), we generally keep both
-        # feature records under the Latin script's LangSys so JP-side
-        # lookups on JP glyphs remain reachable (Issue #2 #6). The
-        # exception is shadowing tags: HarfBuzz effectively lets the first
-        # duplicate tag win under explicit Latin scripts, so for those the
-        # JP-side record has to be dropped or the Latin one becomes
-        # unreachable. Verified shadowing tags so far: every GPOS tag and
-        # GSUB `ccmp`.
-        if jp_lang_sys and jp_lang_sys.FeatureIndex:
-            for old_idx in jp_lang_sys.FeatureIndex:
-                if old_idx in jp_feat_index_map:
-                    tag = None
-                    if old_idx < len(jp_feature_records):
-                        tag = jp_feature_records[old_idx].FeatureTag
-                    # Drop the JP duplicate under explicit Latin scripts
-                    # for tags HB picks the first record of:
-                    #   - any GPOS tag (kern / mark / mkmk / etc.)
-                    #   - GSUB ccmp (verified by hb-shape against
-                    #     M̀ / Ê̄: the Latin-side
-                    #     gravecomb → gravecomb.case rule never fires
-                    #     when the JP-side ccmp is still present)
-                    if script_tag in EXPLICIT_LATIN_SCRIPTS \
-                            and tag in lat_tags_in_langsys:
-                        if table_tag == 'GPOS' or (
-                                table_tag == 'GSUB'
-                                and tag in GSUB_LATN_DEDUPE_TAGS):
-                            continue
-                    feat_indices.append(jp_feat_index_map[old_idx])
-    else:
-        # Unknown script: include both
-        if jp_lang_sys and jp_lang_sys.FeatureIndex:
-            for old_idx in jp_lang_sys.FeatureIndex:
-                if old_idx in jp_feat_index_map:
-                    feat_indices.append(jp_feat_index_map[old_idx])
-        if lat_lang_sys and lat_lang_sys.FeatureIndex:
-            for old_idx in lat_lang_sys.FeatureIndex:
-                if old_idx in lat_feat_index_map:
-                    feat_indices.append(lat_feat_index_map[old_idx])
-
-    # Deduplicate while preserving order
-    seen = set()
-    deduped = []
-    for idx in feat_indices:
-        if idx not in seen:
-            seen.add(idx)
-            deduped.append(idx)
-
-    new_lang_sys.FeatureIndex = sorted(deduped)
-    new_lang_sys.FeatureCount = len(new_lang_sys.FeatureIndex)
-    return new_lang_sys
+    result = otTables.LangSys()
+    result.LookupOrder = None
+    result.ReqFeatureIndex = 0xFFFF
+    result.FeatureIndex = []
+    for tag, indices in groups.items():
+        key = tuple(dict.fromkeys(indices))
+        index = key[0]
+        if len(key) > 1:
+            # Shared source records must stay intact for other languages.
+            if key not in cache:
+                # Copy the params donor's _lat_origin too, so name ID
+                # collisions are resolved against the right source font.
+                donor = next((i for i in key if records[i].Feature.FeatureParams is not None),
+                             index)
+                combined = copy.deepcopy(records[donor])
+                lookups = dict.fromkeys(
+                    li for i in key for li in records[i].Feature.LookupListIndex)
+                combined.Feature.LookupListIndex = list(lookups)
+                combined.Feature.LookupCount = len(lookups)
+                cache[key] = len(records)
+                records.append(combined)
+            index = cache[key]
+        if tag == required:
+            result.ReqFeatureIndex = index
+        else:
+            result.FeatureIndex.append(index)
+    result.FeatureIndex.sort()
+    result.FeatureCount = len(result.FeatureIndex)
+    return result
 
 
 def _merge_ot_table_v2(lat_table, jp_table, lat_font, jp_font, merged,
@@ -3180,10 +3140,6 @@ def _merge_ot_table_v2(lat_table, jp_table, lat_font, jp_font, merged,
     merged_feature_list.FeatureRecord = [f[1] for f in all_features]
     merged_feature_list.FeatureCount = len(all_features)
 
-    # Cache for per-LangSys CJK duplicate-tag combined records, keyed by
-    # (jp_merged_idx, lat_merged_idx). Same combination across LangSys
-    # reuses the same appended FeatureRecord rather than producing a new
-    # one each time.
     combined_record_cache = {}
 
     # --- Step 4: Build merged ScriptList ---
@@ -3200,9 +3156,6 @@ def _merge_ot_table_v2(lat_table, jp_table, lat_font, jp_font, merged,
             all_script_tags.add(sr.ScriptTag)
             lat_script_records[sr.ScriptTag] = sr
 
-    # Capture feature records for _build_lang_sys tag lookups (per-LangSys
-    # dedupe needs the Latin records too).
-    jp_feature_records = jp_ot.FeatureList.FeatureRecord if jp_ot.FeatureList else []
     lat_feature_records = lat_ot.FeatureList.FeatureRecord if lat_ot.FeatureList else []
 
     # Pre-compute Latin/sub GSUB promotions so CJK-script LangSys records can
@@ -3314,6 +3267,11 @@ def _merge_ot_table_v2(lat_table, jp_table, lat_font, jp_font, merged,
     for script_tag in sorted(all_script_tags):
         jp_sr = jp_script_records.get(script_tag)
         lat_sr = lat_script_records.get(script_tag)
+        # Preserve sub-font script fallback. CJK instead uses the scoped
+        # promotions above, so unrelated defaults cannot enter CJK runs.
+        if lat_sr is None and script_tag not in CJK_SCRIPTS:
+            lat_sr = lat_script_records.get('DFLT')
+        promote = script_tag in CJK_SCRIPTS and table_tag == 'GSUB'
 
         new_sr = otTables.ScriptRecord()
         new_sr.ScriptTag = script_tag
@@ -3323,12 +3281,9 @@ def _merge_ot_table_v2(lat_table, jp_table, lat_font, jp_font, merged,
         jp_default = jp_sr.Script.DefaultLangSys if jp_sr else None
         lat_default = lat_sr.Script.DefaultLangSys if lat_sr else None
         new_sr.Script.DefaultLangSys = _build_lang_sys(
-            jp_default, lat_default, script_tag, table_tag,
-            jp_feat_index_map, lat_feat_index_map,
-            jp_feature_records, lat_feature_records,
-            cjk_extra_lat_features=cjk_extras_default,
-            merged_feature_records=merged_feature_list.FeatureRecord,
-            combined_record_cache=combined_record_cache)
+            jp_default, lat_default, jp_feat_index_map, lat_feat_index_map,
+            merged_feature_list.FeatureRecord, combined_record_cache,
+            cjk_extras_default if promote else ())
 
         # Named LangSys records
         lang_sys_tags = set()
@@ -3348,7 +3303,7 @@ def _merge_ot_table_v2(lat_table, jp_table, lat_font, jp_font, merged,
         # under this CJK script. Without this, an Inter `latn/JAN`-only
         # `tnum` is unreachable from any Japanese run shaped under
         # `kana/JAN`.
-        if script_tag in CJK_SCRIPTS and table_tag == 'GSUB':
+        if promote:
             for tag_key, extras in cjk_extras_named.items():
                 if extras and extras != cjk_extras_default:
                     lang_sys_tags.add(tag_key)
@@ -3365,14 +3320,9 @@ def _merge_ot_table_v2(lat_table, jp_table, lat_font, jp_font, merged,
             lat_lang_sys = lat_lang_map.get(lang_tag, lat_default)
             extras = cjk_extras_named.get(lang_tag, cjk_extras_default)
             new_lsr.LangSys = _build_lang_sys(
-                jp_lang_sys,
-                lat_lang_sys,
-                script_tag, table_tag,
-                jp_feat_index_map, lat_feat_index_map,
-                jp_feature_records, lat_feature_records,
-                cjk_extra_lat_features=extras,
-                merged_feature_records=merged_feature_list.FeatureRecord,
-                combined_record_cache=combined_record_cache)
+                jp_lang_sys, lat_lang_sys, jp_feat_index_map, lat_feat_index_map,
+                merged_feature_list.FeatureRecord, combined_record_cache,
+                extras if promote else ())
             new_lang_records.append(new_lsr)
 
         new_sr.Script.LangSysRecord = new_lang_records if new_lang_records else []
@@ -3383,7 +3333,7 @@ def _merge_ot_table_v2(lat_table, jp_table, lat_font, jp_font, merged,
     merged_script_list.ScriptRecord = merged_script_records
     merged_script_list.ScriptCount = len(merged_script_records)
 
-    # CJK duplicate-tag merge may have appended combined FeatureRecords
+    # Duplicate-tag merge may have appended combined FeatureRecords
     # to merged_feature_list.FeatureRecord; refresh the count so it
     # matches the final list.
     merged_feature_list.FeatureCount = len(merged_feature_list.FeatureRecord)
@@ -5277,7 +5227,8 @@ def merge_fonts(config: dict) -> str:
             # reference remap + feature/LangSys cleanup with non-trivial
             # regression risk. Out of scope for the initial CJK-promotion
             # fix; tracked as a follow-up.
-            merge_feature_tables(None, jp_font, merged,
+            merge_feature_tables(lat_font, jp_font, merged,
+                                 lat_name_map=lat_to_merged_name,
                                  lat_scale=final_lat_scale, lat_baseline=lat_baseline,
                                  append_lat_lookups=False,
                                  preserved_lat_names=cross_codepoint_lat_renames,
@@ -5422,6 +5373,10 @@ def merge_fonts(config: dict) -> str:
     # NOTE: the CFF case doesn't need extra normalization here. The base is
     # always a CFF font (we never convert TT→CFF), so all hmtx entries
     # already exist — the merge only overwrote outlines in place.
+
+    # Use final outline bounds and output units, after base metric scaling.
+    if lat_font and "vmtx" not in lat_font and "vmtx" in merged:
+        _synthesize_vertical_metrics(merged, copied)
 
     # Step 12: Sanitise name table — Google Fonts-style output relies on
     # Windows Unicode records, so drop all Macintosh-platform records carried

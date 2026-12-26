@@ -185,11 +185,19 @@ cross-codepoint protection may rename Inter's U+2026 glyph to
 SingleSubst mapping to `ellipsis.sub`, the replacement glyph falls out
 of vertical shaping even though the codepoint is still present.
 
-Therefore every base-derived or base-overlapping rename also carries:
+Base-derived duplicates retain their original `vmtx` and `VORG` entries.
+Renamed replacements also inherit `vert` and `vrt2` SingleSubst mappings.
 
-- `vmtx` rows
-- `VORG` origin records when present
-- `vert` / `vrt2` SingleSubst mappings for renamed inputs
+When the output has `vmtx` and the sub font lacks it, every copied sub
+glyph uses one em of advance and a common vertical origin. Center the
+output typographic line in the em using
+`round((UPM + sTypoAscender + sTypoDescender) / 2)` (use signed
+`hhea` ascent and descent if OS/2 is absent). Subtract the final
+glyph's yMax, or zero for an empty glyph, to get its top side bearing.
+Use the same origin in VORG when present. This supersedes copying a
+replaced glyph's top side bearing, which depends on its old outline.
+Copied components and composites share the same vertical advance and
+origin. Vertical synthesis leaves TrueType `USE_MY_METRICS` flags unchanged.
 
 The rename strategy remains necessary: without splitting shared glyph
 slots, replacing one codepoint would still corrupt collateral CJK
@@ -364,30 +372,29 @@ LookupType 1, including Extension-wrapped type 1; it deletes mapping
 entries, updates Coverage, removes subtables that become empty, and leaves
 the lookup list indices unchanged.
 
-### `ccmp` Duplicate-Tag Dedupe
+### Shared GSUB and GPOS tags
 
-The same shadowing pattern that broke kern under `latn` (HarfBuzz picks
-the first duplicate-tag record) also breaks `ccmp` on the GSUB side.
-Pan-CJK fonts ship their own `ccmp` under `latn`, so the merged LangSys
-ends up with two `ccmp` records and HB only runs the JP-side one. The
-Latin font's case-sensitive combining-mark rules
-(`gravecomb → gravecomb.case` etc.) never fire, so `M̀` / `Ê̄` lose their
-`.case` form on capital letters.
+Each language system references one feature per tag. Combine the reachable
+lookup indices in base then sub order, keeping each once. Cache combinations
+without editing records shared by other languages. For scripts missing from
+the sub font (e.g. Greek or Cyrillic), use its DFLT script. CJK scripts
+retain the selective promotion policy below. A required feature stays in
+the required slot, with the base taking priority if two tags compete.
+Keep the first available FeatureParams in base then sub order, including
+its source for name ID remapping. Explicit sub CJK language systems
+contribute directly. The promotion rules apply to additional Latin features.
 
-`GSUB_LATN_DEDUPE_TAGS` lists GSUB tags that follow the same dedupe rule
-as GPOS under explicit Latin scripts. Verified members: `ccmp` (Latin
-case-sensitive combining marks) and `dlig` (Inter's chain-context
-`f → f.i` / `r → f.1` / `t → t.1` family — the per-entry strip empties
-JP's Latin-input ligatures, but the JP `dlig` *feature record* itself
-still shadows Inter's lookups under `latn`). `aalt` and other GSUB
-shared tags intentionally still keep both records — JP-side `aalt` for
-CJK glyphs needs to remain reachable from `latn` (Issue #2 #6).
+### GDEF classes and mark sets
 
-The dedupe is **per-LangSys**: it only fires when the *current* Latin
-LangSys actually contributes the same tag. If the Latin font has no
-LangSys for a given explicit Latin script (e.g. `grek` when the Latin
-sub doesn't ship Greek), the JP-side `ccmp` for that script stays put
-— there's nothing to shadow it.
+Map sub-font glyph and mark attachment classes to the copied glyph names.
+Replaced slots use sub classes. Retained base glyphs keep their classes.
+When importing GlyphClassDef into a base without one, assign class 3
+to retained base glyphs mapped from Unicode marks (Mn, Mc, Me). Leave
+other base glyphs unclassified. A missing combining mark can then take
+the advance of the missing glyph. Reserve attachment types even for
+classes with no surviving members. Append mark filtering sets in
+source order and remap sub-font lookup references to the new set indices
+and attachment types. Base lookup flags and set indices stay unchanged.
 
 ### Latin User Features Reachable from CJK Scripts
 
@@ -437,7 +444,7 @@ shipped with the initial CJK fix. Subset CID merges
 promotion.
 
 The pre-computed allowlist is built once per `_merge_ot_table_v2` call
-and threaded into `_build_lang_sys` through `cjk_extra_lat_features`.
+and threaded into `_build_lang_sys` through `extras`.
 For each CJK LangSys:
 
 - If the allowlist tag is **not** already on the JP side, the Latin
@@ -449,7 +456,7 @@ For each CJK LangSys:
   combined `FeatureRecord` (JP lookups + Latin lookups) is appended to
   the merged FeatureList and this LangSys references the new index in
   place of the bare JP one. The combined record is cached by
-  `(jp_idx, lat_idx)` so other LangSys that need the same combination
+  `tuple(dict.fromkeys(indices))` so other LangSys that need the same combination
   reuse it. The original JP record stays pristine, so a Latin
   named-only lookup (e.g. `latn/JPN ` `tnum`) cannot leak into
   `kana/dflt` even when both sides reference the same JP feature
